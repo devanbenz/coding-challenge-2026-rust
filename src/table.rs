@@ -9,6 +9,7 @@ pub const NUM_COLUMNS: usize = 5;
 pub type Column<'a> = &'a [u32];
 
 /// A table: five columns with the same number of rows
+#[derive(Debug)]
 pub struct Table<'a> {
     pub columns: [Column<'a>; NUM_COLUMNS],
 }
@@ -42,5 +43,8 @@ pub fn read_column(path: &str) -> Vec<u32> {
     if bytes.len() != 4 + 4 * num_values {
         die(&format!("size mismatch in column file: {path}"));
     }
-    bytes[4..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    bytes[4..]
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
 }

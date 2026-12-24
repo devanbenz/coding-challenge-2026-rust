@@ -19,20 +19,25 @@ mod user;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use query::{Query, read_query};
-use table::{NUM_COLUMNS, Table, die, env_or, read_column};
+use query::{read_query, Query};
+use table::{die, env_or, read_column, Table, NUM_COLUMNS};
 
 /// Number of groups (among the rows with filter > filter_constant) with SUM(sum) > having_constant.
 fn true_cardinality(table: &Table, query: &Query) -> u64 {
-    let (filter, group, sum) =
-        (table.columns[query.filter_column], table.columns[query.group_column], table.columns[query.sum_column]);
+    let (filter, group, sum) = (
+        table.columns[query.filter_column],
+        table.columns[query.group_column],
+        table.columns[query.sum_column],
+    );
     let mut sums: HashMap<u32, u64> = HashMap::new();
     for i in 0..table.num_rows() {
         if filter[i] > query.filter_constant {
             *sums.entry(group[i]).or_insert(0) += sum[i] as u64;
         }
     }
-    sums.values().filter(|&&s| s > query.having_constant).count() as u64
+    sums.values()
+        .filter(|&&s| s > query.having_constant)
+        .count() as u64
 }
 
 /// With estimate [l, u] and true cardinality t:
@@ -61,12 +66,16 @@ fn main() {
     if args.len() < 2 {
         die(&format!("usage: {} <queries.txt>...", args[0]));
     }
-    let statistics_limit: usize = env_or("STATISTICS_LIMIT", "16384").parse().unwrap_or_else(|_| die("invalid STATISTICS_LIMIT"));
+    let statistics_limit: usize = env_or("STATISTICS_LIMIT", "16384")
+        .parse()
+        .unwrap_or_else(|_| die("invalid STATISTICS_LIMIT"));
 
     for path in &args[1..] {
         let file = read_query(path);
         let data: Vec<Vec<u32>> = file.columns.iter().map(|p| read_column(p)).collect();
-        let table = Table { columns: std::array::from_fn(|i| data[i].as_slice()) };
+        let table = Table {
+            columns: std::array::from_fn(|i| data[i].as_slice()),
+        };
         if (0..NUM_COLUMNS).any(|i| table.columns[i].len() != table.num_rows()) {
             die("the columns have different row counts");
         }
@@ -108,6 +117,10 @@ fn main() {
             );
         }
         let n = file.queries.len() as f64;
-        println!("score {:.2} / 100   hit rate {:.2}   estimate {estimate_time:.3}s\n", 50.0 * total / n, hits as f64 / n);
+        println!(
+            "score {:.2} / 100   hit rate {:.2}   estimate {estimate_time:.3}s\n",
+            50.0 * total / n,
+            hits as f64 / n
+        );
     }
 }
