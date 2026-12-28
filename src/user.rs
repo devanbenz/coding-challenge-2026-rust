@@ -22,6 +22,10 @@ fn logical_groups_per_block(budget: u32, total_entries: u32) -> u32 {
 ///
 #[allow(unused_variables)]
 pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
+    // Empty table: all-zero statistics already decode as zero groups.
+    if table.num_rows() == 0 {
+        return;
+    }
     let mut histogram = DvHistogramBuckets::new();
     let mut distinct_groups = DistinctGroups::new();
     let mut group_counts: [u32; 5] = [0; 5];
@@ -75,16 +79,16 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
             sorted_value_chunks.sort_unstable();
             let mut chunks = sorted_value_chunks.chunks(groups_per_block as usize);
 
-            if index == 0 {
-                if let Some(value) = chunks.next_back() {
-                    let last_maxima = *value.last().unwrap();
-                    shared_maximas[max_index] = last_maxima;
-                    let bytes = last_maxima.to_le_bytes();
+            // Every list for this filter column ends at the column's global maximum,
+            // so its final block is stored once in the header (bytes 20..40), not per list.
+            if let Some(value) = chunks.next_back() {
+                let last_maxima = *value.last().unwrap();
+                shared_maximas[max_index] = last_maxima;
+                let bytes = last_maxima.to_le_bytes();
 
-                    let stats_index_start = 20 + (bytes.len() * max_index);
-                    statistics[stats_index_start..stats_index_start + bytes.len()]
-                        .copy_from_slice(&bytes);
-                }
+                let stats_index_start = 20 + (bytes.len() * max_index);
+                statistics[stats_index_start..stats_index_start + bytes.len()]
+                    .copy_from_slice(&bytes);
             }
 
             for chunk in chunks {
@@ -193,16 +197,10 @@ pub fn estimate(statistics: &[u8], query: &Query) -> (u64, u64) {
     let logical_budget = (max_available_slots / columns + (columns - 1)) * columns;
     let k = choose_groups_per_block(logical_budget, columns, &decoded_group_counts);
 
-    // Stored maxima per (group, filter) list. Group column 0 had its final block moved
-    // to the shared header (bytes 20..40); the other group columns keep their final block.
-    let stored_blocks = |group: usize| -> usize {
-        let blocks = decoded_group_counts[group].div_ceil(k) as usize;
-        if group == 0 {
-            blocks.saturating_sub(1)
-        } else {
-            blocks
-        }
-    };
+    // Stored maxima per (group, filter) list. The final block of every list is the filter
+    // column's global maximum, stored once in the header (bytes 20..40).
+    let stored_blocks =
+        |group: usize| -> usize { decoded_group_counts[group].div_ceil(k) as usize - 1 };
 
     // Lists are written group-major, filter-minor, starting at byte 40.
     let mut offset = 40;
@@ -216,9 +214,7 @@ pub fn estimate(statistics: &[u8], query: &Query) -> (u64, u64) {
         .take(stored_blocks(group_col))
         .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
         .collect();
-    if group_col == 0 {
-        block_maxima.push(decoded_global_maximas[filter_col]);
-    }
+    block_maxima.push(decoded_global_maximas[filter_col]);
 
     // Sorted blocks: the first block whose maximum passes c > x is the only uncertain one.
     // Its maximum is a real group that passes; every later block passes entirely.
