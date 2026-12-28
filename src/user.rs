@@ -127,10 +127,140 @@ pub fn choose_groups_per_block(budget: u32, filter_cols_count: u32, group_sizes:
     return k;
 }
 
+pub fn decode_group_counts(statistics: &[u8]) -> [u32; 5] {
+    // 5 groups with 4 bytes each
+    const INDEX: usize = BYTES_PER_MAXIMUM as usize * 5;
+    let group_counts_bytes = &statistics[0..INDEX];
+    let mut output: [u32; 5] = [0; 5];
+
+    for index in 0..output.len() {
+        let index_start = index * BYTES_PER_MAXIMUM as usize;
+        let index_end = index_start + BYTES_PER_MAXIMUM as usize;
+        let bytes: [u8; 4] = group_counts_bytes[index_start..index_end]
+            .try_into()
+            .expect("Should create a sub-slice with exactly 4 bytes");
+        let logical_group_size = u32::from_le_bytes(bytes);
+        output[index] = logical_group_size;
+    }
+
+    output
+}
+
+pub fn decode_global_maximas(statistics: &[u8]) -> [u32; 5] {
+    // 5 groups with 4 bytes each
+    const INDEX: usize = BYTES_PER_MAXIMUM as usize * 5;
+    // Stop at 40th index
+    const END_INDEX: usize = (BYTES_PER_MAXIMUM as usize * 5) * 2;
+    let group_counts_bytes = &statistics[INDEX..END_INDEX];
+    let mut output: [u32; 5] = [0; 5];
+
+    for index in 0..output.len() {
+        // Start at 20th index
+        let index_start = index * BYTES_PER_MAXIMUM as usize;
+        let index_end = index_start + BYTES_PER_MAXIMUM as usize;
+        let bytes: [u8; 4] = group_counts_bytes[index_start..index_end]
+            .try_into()
+            .expect("Should create a sub-slice with exactly 4 bytes");
+        let logical_global_maxima = u32::from_le_bytes(bytes);
+        output[index] = logical_global_maxima;
+    }
+
+    output
+}
+
 /// Interpret your statistics to provide a (lower, upper) cardinality estimate
 #[allow(unused_variables)]
 pub fn estimate(statistics: &[u8], query: &Query) -> (u64, u64) {
-    println!("{:?}", statistics);
+    let filter_col = query.filter_column;
+    let group_col = query.group_column;
+    let sum_col = query.sum_column;
+    let x = query.filter_constant;
+    let y = query.having_constant;
+
+    let decoded_group_counts = decode_group_counts(&statistics);
+    let decoded_global_maximas = decode_global_maximas(&statistics);
+
+    // Every column has the same row count, so one empty column means an empty table.
+    let group_count = decoded_group_counts[group_col];
+    if group_count == 0 || decoded_global_maximas[filter_col] <= x {
+        return (0, 0);
+    }
+
+    // Recompute K exactly the way build_statistics did.
+    let columns = decoded_group_counts.len() as u32;
+    let header_bytes = columns * BYTES_PER_MAXIMUM;
+    let max_available_slots = (statistics.len() as u32 - header_bytes) / BYTES_PER_MAXIMUM;
+    let logical_budget = (max_available_slots / columns + (columns - 1)) * columns;
+    let k = choose_groups_per_block(logical_budget, columns, &decoded_group_counts);
+
+    // Stored maxima per (group, filter) list. Group column 0 had its final block moved
+    // to the shared header (bytes 20..40); the other group columns keep their final block.
+    let stored_blocks = |group: usize| -> usize {
+        let blocks = decoded_group_counts[group].div_ceil(k) as usize;
+        if group == 0 {
+            blocks.saturating_sub(1)
+        } else {
+            blocks
+        }
+    };
+
+    // Lists are written group-major, filter-minor, starting at byte 40.
+    let mut offset = 40;
+    for group in 0..group_col {
+        offset += stored_blocks(group) * columns as usize * BYTES_PER_MAXIMUM as usize;
+    }
+    offset += stored_blocks(group_col) * filter_col * BYTES_PER_MAXIMUM as usize;
+
+    let mut block_maxima: Vec<u32> = statistics[offset..]
+        .chunks_exact(BYTES_PER_MAXIMUM as usize)
+        .take(stored_blocks(group_col))
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    if group_col == 0 {
+        block_maxima.push(decoded_global_maximas[filter_col]);
+    }
+
+    // Sorted blocks: the first block whose maximum passes c > x is the only uncertain one.
+    // Its maximum is a real group that passes; every later block passes entirely.
+    let block_count = block_maxima.len() as u32;
+    let last_block_size = group_count - (block_count - 1) * k;
+    let block_size = |i: usize| {
+        if i as u32 == block_count - 1 {
+            last_block_size
+        } else {
+            k
+        }
+    };
+
+    let first_pass = block_maxima
+        .iter()
+        .position(|&maximum| maximum > x)
+        .expect("global maximum > x, so the final block passes");
+    let later: u32 = (first_pass + 1..block_maxima.len()).map(block_size).sum();
+    let where_lower = (1 + later) as u64;
+    let where_upper = (block_size(first_pass) + later) as u64;
+
+    // HAVING SUM(s) > y. Sums are of u32 values, so they never go negative.
+    let sum_max = decoded_global_maximas[sum_col];
+    if sum_max == 0 {
+        // Every s is 0, so every sum is 0 <= y.
+        return (0, 0);
+    }
+    let constant_sum_value = decoded_group_counts[sum_col] == 1;
+    let lower = if constant_sum_value && sum_max as u64 > y {
+        // s is constant c > y: any nonempty group sums to at least c.
+        where_lower
+    } else if sum_col == filter_col && y <= x as u64 {
+        // Every surviving row has s = c > x, so each surviving group sums to at least x + 1.
+        where_lower
+    } else if sum_col == group_col && y == 0 {
+        // SUM = rows * key, positive unless the key is 0. At most one group has key 0.
+        where_lower - 1
+    } else {
+        0
+    };
+
+    (lower, where_upper)
 }
 
 #[cfg(test)]
